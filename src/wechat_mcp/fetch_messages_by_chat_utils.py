@@ -4,7 +4,7 @@ import io
 import os
 import re
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 from ApplicationServices import (
@@ -25,6 +25,7 @@ from .file_analysis import FileAttachment, enrich_file_attachment
 from .image_analysis import ImageAttachment, enrich_image_attachment, is_image_message
 from .logging_config import logger
 from .mac_vision_ocr import OcrTextBlock, ocr_image_bytes
+from .mention_analysis import ReplyContext, enrich_message
 from .wechat_accessibility import (
     ax_get,
     axvalue_to_point,
@@ -302,6 +303,9 @@ class ChatMessage:
     sender_name: str | None = None
     file_info: FileAttachment | None = None
     image_info: ImageAttachment | None = None
+    mentions: list[str] = field(default_factory=list)
+    reply_to: ReplyContext | None = None
+    is_self_mention: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1275,6 +1279,33 @@ def fetch_recent_messages(
         logger.debug(
             "Stage 4: processed %d image message(s)", image_detected
         )
+
+    # Stage 5: pure-text extraction of @mentions and quote-reply context.
+    # Zero cost, always on. Reply detection runs first so mentions in a
+    # quoted body are not mis-attributed to the current speaker.
+    mention_count = 0
+    reply_count = 0
+    self_mention_count = 0
+    for msg in messages:
+        mentions, reply, self_flag = enrich_message(
+            msg.text, ME_ACCOUNT_DISPLAY_NAME
+        )
+        msg.mentions = mentions
+        msg.reply_to = reply
+        msg.is_self_mention = self_flag
+        if mentions:
+            mention_count += 1
+        if reply is not None:
+            reply_count += 1
+        if self_flag:
+            self_mention_count += 1
+    logger.debug(
+        "Stage 5: %d message(s) with mentions, %d with reply, "
+        "%d self-mentions",
+        mention_count,
+        reply_count,
+        self_mention_count,
+    )
 
     logger.info(
         "Fetched %d messages from current chat (requested last_n=%d)",
