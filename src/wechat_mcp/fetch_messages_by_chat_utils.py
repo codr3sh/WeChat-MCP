@@ -39,12 +39,28 @@ from .wechat_accessibility import (
 # are in screen-point coordinates.
 SENDER_MATCH_X_LEFT = 60  # how far left of bubble.x the name may start
 SENDER_MATCH_X_RIGHT = 300  # how far right of bubble.x the name may start
-SENDER_MATCH_Y_ABOVE = 50  # how far above bubble.top we will search
+SENDER_MATCH_Y_ABOVE = 35  # how far above bubble.top we will search
+# Note: real sender labels sit 5-30 px above bubble.top; quote-reply
+# references from the previous message sit 40+ px above. The 35 px
+# threshold cleanly separates them (was 50, which let quote refs leak).
 SENDER_MATCH_Y_BELOW = 30  # how far below bubble.top we will search
 # Note: WeChat renders the sender name text inside the upper portion of the
 # bubble's row (the AX-reported bubble.top sits above the name's baseline),
 # so we need to extend the search downward, not just upward.
 SENDER_MATCH_TARGET_DY = 15  # expected y distance of name center above bubble.top
+
+# Stage 2: ME/OTHER classification via OCR block x-position relative to the
+# messages-list midline. If a bubble's in-range OCR blocks straddle the
+# midline by more than this many points on each side, the row's geometry
+# is ambiguous — we log a WARNING and fall back to the name-presence
+# heuristic for that bubble.
+SENDER_CLASSIFY_WARN_SPAN = 50
+
+# WeChat does not render a sender-name label above the logged-in user's own
+# messages, so OCR never supplies a name for ME bubbles. We assign this
+# display name unconditionally to every ME bubble after classification to
+# match what the user would see if they opened their own profile in WeChat.
+ME_ACCOUNT_DISPLAY_NAME = "Andrew NinjaLogistics"
 
 # X-position bucket size (in points) used to decide whether two bubbles are
 # in the same sender "column" for inheritance purposes.
@@ -229,6 +245,12 @@ def classify_sender_for_message(
     """
     Heuristic classification of a message sender by sampling coloured pixels on
     the left/right side of the message bubble.
+
+    DEPRECATED (Stage 2): superseded by :func:`_classify_senders_by_ocr_position`,
+    which infers ME/OTHER from the x-position of the full-window OCR blocks
+    that land inside each bubble's row. Kept in place for now as documented
+    baseline of the prior pixel-threshold approach; its output is overwritten
+    by the Stage 2 classifier in :func:`_ocr_sender_names`.
     """
     list_x, list_y = list_origin
     msg_x, msg_y = message_pos
@@ -583,6 +605,139 @@ def _match_names_to_bubbles(
     return chosen
 
 
+def _classify_senders_by_ocr_position(
+    messages: list[ChatMessage],
+    metas: list[_BubbleMeta],
+    ocr_blocks: list[OcrTextBlock],
+    capture_offset: tuple[int, int],
+    scale: tuple[float, float],
+    msg_list_bbox: tuple[float, float, float, float],
+) -> None:
+    """Populate ``ChatMessage.sender`` (ME / OTHER / UNKNOWN) by comparing
+    the mean x-position of OCR blocks inside each bubble's y-row against
+    the messages-list midline.
+
+    Primary signal: OCR text blocks are rendered inside the bubble's
+    visible rectangle, so their aggregate x-position reliably reflects
+    bubble alignment regardless of the AX-reported bubble-row width (which
+    always spans the full messages-list width and is therefore useless for
+    this purpose on its own).
+
+    Fallback for bubbles with no OCR blocks in range (scrolled off the
+    viewport, or an image/file placeholder with no recognisable text):
+    presence of a ``sender_name`` implies OTHER (WeChat never labels the
+    user's own messages); absence leaves ``UNKNOWN``.
+    """
+    ml_l, ml_t, ml_r, ml_b = msg_list_bbox
+    midline_x = (ml_l + ml_r) / 2.0
+
+    # Translate every OCR block's center to screen coords once.
+    block_centers: list[tuple[float, float]] = []
+    for block in ocr_blocks:
+        sbox = _pixel_bbox_to_screen(block.bbox, capture_offset, scale)
+        block_centers.append(
+            ((sbox[0] + sbox[2]) / 2.0, (sbox[1] + sbox[3]) / 2.0)
+        )
+
+    me_count = 0
+    other_count = 0
+    unknown_count = 0
+
+    for i, (msg, (point, size, identifier)) in enumerate(zip(messages, metas)):
+        if identifier != _BUBBLE_IDENTIFIER:
+            continue
+        if point is None or size is None:
+            msg.sender = (
+                "OTHER" if msg.sender_name else "UNKNOWN"
+            )
+            if msg.sender == "OTHER":
+                other_count += 1
+            else:
+                unknown_count += 1
+            continue
+
+        bubble_y_top = point[1]
+        bubble_y_bottom = point[1] + size[1]
+
+        # Clamp y_bottom to the next bubble's top to stop tall rows from
+        # reaching down into the next message's OCR content.
+        for j in range(i + 1, len(metas)):
+            next_point, _next_size, next_ident = metas[j]
+            if next_ident == _BUBBLE_IDENTIFIER and next_point is not None:
+                if next_point[1] > bubble_y_top:
+                    bubble_y_bottom = min(bubble_y_bottom, next_point[1])
+                break
+
+        in_range_xs: list[float] = []
+        for cx, cy in block_centers:
+            if not (ml_l <= cx <= ml_r):
+                continue
+            if bubble_y_top <= cy <= bubble_y_bottom:
+                in_range_xs.append(cx)
+
+        if in_range_xs:
+            min_x = min(in_range_xs)
+            max_x = max(in_range_xs)
+            straddles = (
+                max_x > midline_x + SENDER_CLASSIFY_WARN_SPAN
+                and min_x < midline_x - SENDER_CLASSIFY_WARN_SPAN
+            )
+            if straddles:
+                logger.warning(
+                    "sender classification: bubble at screen=(%.0f, %.0f) has "
+                    "OCR blocks straddling the midline (min_x=%.0f, max_x=%.0f, "
+                    "midline=%.0f) — falling back to name-presence heuristic",
+                    point[0],
+                    point[1],
+                    min_x,
+                    max_x,
+                    midline_x,
+                )
+                msg.sender = "OTHER" if msg.sender_name else "UNKNOWN"
+            else:
+                mean_x = sum(in_range_xs) / len(in_range_xs)
+                msg.sender = "OTHER" if mean_x < midline_x else "ME"
+                if _verbose_debug():
+                    logger.debug(
+                        "sender classification: bubble at screen=(%.0f, %.0f) "
+                        "mean_x=%.0f midline=%.0f -> %s (n_blocks=%d)",
+                        point[0],
+                        point[1],
+                        mean_x,
+                        midline_x,
+                        msg.sender,
+                        len(in_range_xs),
+                    )
+        else:
+            msg.sender = "OTHER" if msg.sender_name else "UNKNOWN"
+
+        if msg.sender == "ME":
+            me_count += 1
+        elif msg.sender == "OTHER":
+            other_count += 1
+        else:
+            unknown_count += 1
+
+    # WeChat does not render a sender-name label above the user's own
+    # messages, so any sender_name on a ME bubble was either inherited
+    # incorrectly from an adjacent OTHER bubble (the AX tree reports the
+    # same bubble.x for both columns, defeating x-bucket isolation) or
+    # spatially mis-matched to a left-side OCR block. Overwrite to the
+    # logged-in account's display name.
+    for msg in messages:
+        if msg.sender == "ME":
+            msg.sender_name = ME_ACCOUNT_DISPLAY_NAME
+
+    total = me_count + other_count + unknown_count
+    logger.debug(
+        "sender classification: ME=%d OTHER=%d UNKNOWN=%d (of %d bubbles)",
+        me_count,
+        other_count,
+        unknown_count,
+        total,
+    )
+
+
 def _save_debug_overlay(
     window_bbox: tuple[int, int, int, int],
     ocr_blocks: list[OcrTextBlock],
@@ -720,6 +875,9 @@ def _ocr_sender_names(
     chosen = _match_names_to_bubbles(
         messages, metas, ocr_blocks, capture_offset, scale, msg_list_bbox
     )
+    _classify_senders_by_ocr_position(
+        messages, metas, ocr_blocks, capture_offset, scale, msg_list_bbox
+    )
     if _verbose_debug():
         _save_debug_overlay(
             window_bbox,
@@ -760,6 +918,31 @@ def _inherit_sender_names(
     ]
     nulls_before = sum(1 for i in bubble_indices if messages[i].sender_name is None)
 
+    # Per-direction fill counters keyed by "source_sender→recipient_sender",
+    # logged once at the end of both passes for debug visibility.
+    fill_counts = {"ME→ME": 0, "OTHER→OTHER": 0, "OTHER→UNKNOWN": 0}
+
+    def _allowed_source(recipient_sender: SenderLabel, source_sender: SenderLabel) -> bool:
+        """Stage 2 inheritance gate (Option B):
+
+          - ME  recipient: only ME source
+          - OTHER recipient: only OTHER source
+          - UNKNOWN recipient: only OTHER source (never ME, never UNKNOWN)
+
+        AX reports identical bubble.x for ME and OTHER rows on this WeChat
+        build, so x-bucket alone cannot prevent cross-column leakage;
+        sender equality is the authoritative boundary. UNKNOWN→OTHER is
+        the one asymmetric exception, restoring inheritance for scroll-
+        batch bubbles that the Stage 2 classifier could not see.
+        """
+        if recipient_sender == "ME":
+            return source_sender == "ME"
+        if recipient_sender == "OTHER":
+            return source_sender == "OTHER"
+        if recipient_sender == "UNKNOWN":
+            return source_sender == "OTHER"
+        return False
+
     def _try_inherit(i: int, step: int) -> None:
         msg = messages[i]
         point, _size, identifier = metas[i]
@@ -769,12 +952,19 @@ def _inherit_sender_names(
             or point is None
         ):
             return
+        my_sender = msg.sender
         x_bucket = round(point[0] / SENDER_X_BUCKET)
         considered = 0
         j = i + step
         while 0 <= j < n:
             other_point, _other_size, other_ident = metas[j]
             if other_ident != _BUBBLE_IDENTIFIER:
+                j += step
+                continue
+            # Skip bubbles whose sender classification is not an allowed
+            # source for this recipient. Skip rather than stop so that we
+            # can still reach a permitted ancestor across an interruption.
+            if not _allowed_source(my_sender, messages[j].sender):
                 j += step
                 continue
             if other_point is None:
@@ -788,6 +978,10 @@ def _inherit_sender_names(
                 return
             if messages[j].sender_name is not None:
                 msg.sender_name = messages[j].sender_name
+                src = messages[j].sender
+                key = f"{src}→{my_sender}"
+                if key in fill_counts:
+                    fill_counts[key] += 1
                 return
             considered += 1
             if considered >= SENDER_INHERIT_LOOKBACK:
@@ -806,6 +1000,14 @@ def _inherit_sender_names(
         nulls_before - nulls_after,
         nulls_before,
         nulls_after,
+    )
+    logger.debug(
+        "inheritance: ME→ME=%d, OTHER→OTHER=%d, OTHER→UNKNOWN=%d, filled=%d of %d",
+        fill_counts["ME→ME"],
+        fill_counts["OTHER→OTHER"],
+        fill_counts["OTHER→UNKNOWN"],
+        sum(fill_counts.values()),
+        nulls_before,
     )
 
 
