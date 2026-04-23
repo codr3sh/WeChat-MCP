@@ -10,6 +10,7 @@ from .logging_config import logger
 from .add_contact_by_wechat_id_utils import (
     add_contact_by_wechat_id as ax_add_contact_by_wechat_id,
 )
+from .chat_scanner import scan_chats as ax_scan_chats
 from .fetch_messages_by_chat_utils import ChatMessage, fetch_recent_messages
 from .publish_moment_utils import publish_moment_without_media as ax_publish_moment
 from .reply_to_messages_by_chat_utils import send_message
@@ -236,6 +237,52 @@ def publish_moment_without_media(
             "error": str(exc),
             "content": content,
         }
+
+
+@mcp.tool()
+def scan_chats() -> list[dict[str, Any]]:
+    """
+    List all WeChat conversations visible in the sidebar with their
+    unread counts, mention flags, and last-message previews.
+
+    Reads the AX tree only — does NOT open any chat and does NOT
+    mark anything as read. Safe to call repeatedly; no side effects
+    on the WeChat UI as seen by other users.
+
+    Returns a list of overview objects in WeChat's display order
+    (most-recent activity first):
+
+      [
+        {
+          "name": "Customer Service",
+          "unread_count": 1,
+          "has_mention": true,
+          "last_preview": "[You were mentioned] Catalin: ...",
+          "last_timestamp": ""        # not yet extracted (Stage 6 limitation)
+        },
+        ...
+      ]
+
+    The returned ``name`` round-trips into ``fetch_messages_by_chat``
+    — pass it directly when you need to read messages from a chat
+    that has unread activity.
+    """
+    logger.info("Tool scan_chats called")
+    try:
+        overviews = ax_scan_chats()
+        result = [o.to_dict() for o in overviews]
+        total_unread = sum(o.unread_count for o in overviews)
+        with_mention = sum(1 for o in overviews if o.has_mention)
+        logger.info(
+            "scan_chats returning %d overview(s); total unread=%d, with-mention=%d",
+            len(result),
+            total_unread,
+            with_mention,
+        )
+        return result
+    except Exception as exc:
+        logger.exception("Error in scan_chats: %s", exc)
+        return [{"error": str(exc), "tool": "scan_chats"}]
 
 
 def main() -> None:
