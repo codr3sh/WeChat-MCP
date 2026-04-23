@@ -1,20 +1,28 @@
 from __future__ import annotations
 
+import io
+import os
+import re
 import time
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
 from ApplicationServices import (
     kAXChildrenAttribute,
+    kAXIdentifierAttribute,
     kAXListRole,
+    kAXParentAttribute,
     kAXPositionAttribute,
+    kAXRoleAttribute,
     kAXSizeAttribute,
     kAXTitleAttribute,
     kAXValueAttribute,
+    kAXWindowRole,
 )
-from PIL import ImageGrab
+from PIL import ImageDraw, ImageGrab
 
 from .logging_config import logger
+from .mac_vision_ocr import OcrTextBlock, ocr_image_bytes
 from .wechat_accessibility import (
     ax_get,
     axvalue_to_point,
@@ -24,6 +32,85 @@ from .wechat_accessibility import (
     post_scroll,
     dfs,
 )
+
+
+# Spatial-matching tunables for picking the sender-name OCR block whose
+# rendered location on screen is closest to a given chat bubble. All values
+# are in screen-point coordinates.
+SENDER_MATCH_X_LEFT = 60  # how far left of bubble.x the name may start
+SENDER_MATCH_X_RIGHT = 300  # how far right of bubble.x the name may start
+SENDER_MATCH_Y_ABOVE = 50  # how far above bubble.top we will search
+SENDER_MATCH_Y_BELOW = 30  # how far below bubble.top we will search
+# Note: WeChat renders the sender name text inside the upper portion of the
+# bubble's row (the AX-reported bubble.top sits above the name's baseline),
+# so we need to extend the search downward, not just upward.
+SENDER_MATCH_TARGET_DY = 15  # expected y distance of name center above bubble.top
+
+# X-position bucket size (in points) used to decide whether two bubbles are
+# in the same sender "column" for inheritance purposes.
+SENDER_X_BUCKET = 15
+
+# Maximum number of preceding chat-bubble messages to look back when
+# inheriting a sender name across consecutive same-sender messages.
+SENDER_INHERIT_LOOKBACK = 8
+
+# Maximum length (chars) of an accepted sender name. Real display names are
+# short; longer OCR results almost always mean we captured message text.
+SENDER_NAME_MAX_LEN = 30
+
+# Identifier WeChat assigns to message-bubble AX elements (timestamp
+# separators are also AXStaticText but carry no identifier).
+_BUBBLE_IDENTIFIER = "chat_bubble_item_view"
+
+
+def _verbose_debug() -> bool:
+    """Gate for per-OCR-block / per-bubble DEBUG logs and overlay saves.
+
+    Enabled when the ``WECHAT_MCP_VERBOSE_DEBUG`` env var is set to a
+    truthy value. High-level one-per-fetch DEBUG lines (GEOMETRY, OCR
+    batch summary, inheritance pass) always fire regardless.
+    """
+    return bool(os.environ.get("WECHAT_MCP_VERBOSE_DEBUG"))
+
+# Screen-coord bbox of the WeChat window, refreshed once per fetch by
+# _log_geometry_diagnostics. Used by the full-window OCR capture path and
+# by the debug overlay.
+_LAST_WINDOW_BBOX: tuple[int, int, int, int] | None = None
+
+# Regexes used to reject OCR strings that are clearly timestamp separators
+# bleeding into the sender-name strip rather than a real display name.
+_TIMESTAMP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^\d{1,2}:\d{2}(\s?(AM|PM))?$", re.IGNORECASE),
+    re.compile(r"^\d{1,2}/\d{1,2}(/\d{2,4})?$"),
+    re.compile(r"^\d{4}-\d{1,2}-\d{1,2}$"),
+    re.compile(r"^(Yesterday|Today)$", re.IGNORECASE),
+    re.compile(r"^(昨天|今天|前天)$"),
+    re.compile(r"^(星期[一二三四五六日天]|周[一二三四五六日天])$"),
+)
+
+# Common English function words. If any appear as a whole word in an OCR
+# result the result is rejected — real display names are proper nouns and
+# do not contain conjunctions / prepositions / auxiliaries.
+_FUNCTION_WORDS = (
+    "if", "was", "the", "and", "but", "is", "are", "to", "for", "with",
+    "from", "have", "has", "by", "at", "in", "on", "this", "that",
+)
+_FUNCTION_WORD_RE = re.compile(
+    r"\b(?:" + "|".join(_FUNCTION_WORDS) + r")\b", re.IGNORECASE
+)
+
+# Sentence-level punctuation that real display names never contain.
+# Quotes covered: straight double, curly double, U+201C / U+201D, full-width.
+_SENTENCE_PUNCT_RE = re.compile(r'[?!"“”„«»()（）]')
+
+# Comma or full stop wedged between words ("hello, world." / "Yes. Then").
+# Allows leading/trailing periods (e.g. abbreviations) and apostrophes.
+_INTRA_WORD_PUNCT_RE = re.compile(r"\w[,.]\s+\w")
+
+# Common Chinese characters / phrases that signal conversational message
+# text rather than a proper-noun display name.
+_CHINESE_BAD_CHARS = frozenset("的了在和我你他请")
+_CHINESE_BAD_PHRASES = ("麻烦", "谢谢")
 
 
 def get_messages_list(ax_app: Any) -> Any:
@@ -188,9 +275,632 @@ def classify_sender_for_message(
 class ChatMessage:
     sender: SenderLabel
     text: str
+    sender_name: str | None = None
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+# A parallel "metadata" tuple stored alongside each ChatMessage during the
+# scroll-merge loop. Carries information needed for OCR and inheritance but
+# not surfaced in the public ChatMessage schema.
+#   (point, size, identifier)
+# point/size may be None if AX did not return geometry; identifier may be
+# None for timestamp separators.
+_BubbleMeta = tuple[
+    tuple[float, float] | None,
+    tuple[float, float] | None,
+    str | None,
+]
+
+
+def _looks_like_timestamp(text: str) -> bool:
+    return any(p.match(text) for p in _TIMESTAMP_PATTERNS)
+
+
+def _classify_message_text(text: str) -> str:
+    """Return ``"ok"`` if ``text`` looks like a real display name, otherwise
+    a short reason code naming which filter rejected it.
+    """
+    if len(text) > SENDER_NAME_MAX_LEN:
+        return "length"
+    if text[0].islower():
+        # Real display names are Title Case (Latin-script) or non-cased
+        # CJK glyphs; a leading lowercase letter signals message body.
+        return "leading_lower"
+    if ":" in text or "：" in text:
+        # Names never contain colons; metadata / quotes / "T:" fragments do.
+        return "colon"
+    if _SENTENCE_PUNCT_RE.search(text):
+        return "sentence_punct"
+    if _INTRA_WORD_PUNCT_RE.search(text):
+        return "intra_word_punct"
+    if _FUNCTION_WORD_RE.search(text):
+        return "function_word"
+    if any(c in _CHINESE_BAD_CHARS for c in text):
+        return "chinese_char"
+    if any(p in text for p in _CHINESE_BAD_PHRASES):
+        return "chinese_phrase"
+    return "ok"
+
+
+def _looks_like_message_text(text: str) -> bool:
+    """Reject OCR results that look like message body, not a display name.
+
+    Display names are short proper nouns. Anything containing sentence
+    punctuation, common English function words, or common Chinese
+    conversational characters is almost certainly bleed-through from the
+    bubble above the strip rather than a real sender name.
+    """
+    reason = _classify_message_text(text)
+    if _verbose_debug():
+        logger.debug("reject check: input=%r, reason=%s", text, reason)
+    return reason != "ok"
+
+
+def _ocr_full_window(
+    window_bbox: tuple[int, int, int, int],
+) -> tuple[list[OcrTextBlock], tuple[int, int], tuple[float, float]]:
+    """Capture the WeChat window, run Vision OCR, and return:
+
+      - ``blocks``         : OCR text blocks with **image-local pixel**
+                             bboxes (origin at the captured image's
+                             top-left, before any translation).
+      - ``capture_offset`` : the screen-**point** coords of the image's
+                             top-left (= ``(window_bbox[0], window_bbox[1])``).
+      - ``scale``          : ``(image_pixels / screen_points)`` per axis.
+                             On Retina displays :func:`ImageGrab.grab`
+                             returns a 2x-sized image, so the raw OCR
+                             bboxes are in pixel units while bubble
+                             positions from AX are in screen-point units.
+                             Callers must divide pixel coords by ``scale``
+                             and add ``capture_offset`` to reach screen
+                             points.
+
+    Keeping image-local pixels on the blocks (rather than pre-translating
+    them here) lets the matcher log both coordinate systems side by side
+    for debugging.
+
+    Emits a WARNING log if the window grab fails or if Vision returns no
+    text blocks.
+    """
+    wl, wt, wr, wb = (int(v) for v in window_bbox)
+    point_w = max(1, wr - wl)
+    point_h = max(1, wb - wt)
+    capture_offset = (wl, wt)
+
+    try:
+        img = ImageGrab.grab(bbox=window_bbox)
+    except Exception as exc:  # pragma: no cover - macOS capture failure
+        logger.warning(
+            "Full-window capture failed for bbox=%s: %s", window_bbox, exc
+        )
+        return [], capture_offset, (1.0, 1.0)
+
+    scale = (img.width / point_w, img.height / point_h)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    img_bytes = buf.getvalue()
+
+    try:
+        blocks = ocr_image_bytes(img_bytes)
+    except Exception as exc:  # pragma: no cover - vision failures
+        logger.warning("Full-window OCR call raised: %s", exc)
+        return [], capture_offset, scale
+
+    if not blocks:
+        logger.warning(
+            "Full-window OCR returned zero text blocks "
+            "(window_bbox=%s, image_size=%s, scale=%s)",
+            window_bbox,
+            img.size,
+            scale,
+        )
+    else:
+        logger.debug(
+            "Full-window OCR returned %d block(s) "
+            "(window_bbox=%s, image_size=%s, scale=%.3fx / %.3fy)",
+            len(blocks),
+            window_bbox,
+            img.size,
+            scale[0],
+            scale[1],
+        )
+    return blocks, capture_offset, scale
+
+
+def _pixel_bbox_to_screen(
+    pixel_bbox: tuple[int, int, int, int],
+    capture_offset: tuple[int, int],
+    scale: tuple[float, float],
+) -> tuple[int, int, int, int]:
+    """Translate an image-local pixel bbox into screen-**point** coords."""
+    ox, oy = capture_offset
+    sx, sy = scale
+    l, t, r, b = pixel_bbox
+    return (
+        int(round(l / sx)) + ox,
+        int(round(t / sy)) + oy,
+        int(round(r / sx)) + ox,
+        int(round(b / sy)) + oy,
+    )
+
+
+def _match_names_to_bubbles(
+    messages: list[ChatMessage],
+    metas: list[_BubbleMeta],
+    ocr_blocks: list[OcrTextBlock],
+    capture_offset: tuple[int, int],
+    scale: tuple[float, float],
+    msg_list_bbox: tuple[float, float, float, float],
+) -> list[str | None]:
+    """For each chat-bubble in ``messages``, pick the OCR block whose
+    rendered screen position most plausibly labels it, and assign that
+    block's text as ``sender_name``.
+
+    Translates each OCR block's image-local pixel bbox into screen points
+    using ``capture_offset`` and ``scale`` before comparing against the
+    bubble's (screen-point) search rect. Returns a parallel list of the
+    names chosen (``None`` for non-bubble items and unmatched bubbles).
+    """
+    ml_l, ml_t, ml_r, ml_b = msg_list_bbox
+
+    # Pre-filter: keep only OCR blocks whose **screen** center is inside
+    # the messages list bbox (drops title bar / footer chrome) and that
+    # survive the semantic name filters (drops timestamps + body text).
+    candidates: list[
+        tuple[
+            OcrTextBlock,
+            str,
+            tuple[int, int, int, int],  # screen-point bbox
+            tuple[float, float],  # screen-point center
+        ]
+    ] = []
+    for block in ocr_blocks:
+        screen_bbox = _pixel_bbox_to_screen(block.bbox, capture_offset, scale)
+        cx = (screen_bbox[0] + screen_bbox[2]) / 2.0
+        cy = (screen_bbox[1] + screen_bbox[3]) / 2.0
+        if not (ml_l <= cx <= ml_r and ml_t <= cy <= ml_b):
+            continue
+        cleaned = block.text.strip().strip("·•:").strip()
+        if not cleaned:
+            continue
+        if _looks_like_timestamp(cleaned):
+            continue
+        if _looks_like_message_text(cleaned):
+            continue
+        candidates.append((block, cleaned, screen_bbox, (cx, cy)))
+
+    matched_count = 0
+    unmatched_count = 0
+
+    logger.debug(
+        "name matching: %d total OCR blocks, %d candidates after filters "
+        "(capture_offset=%s, scale=%s)",
+        len(ocr_blocks),
+        len(candidates),
+        capture_offset,
+        scale,
+    )
+    if _verbose_debug():
+        for block, cleaned, screen_bbox, (cx, cy) in candidates:
+            logger.debug(
+                "  candidate text=%r bbox_image_local=%s bbox_screen_translated=%s "
+                "center_screen=(%.0f, %.0f)",
+                cleaned,
+                block.bbox,
+                screen_bbox,
+                cx,
+                cy,
+            )
+
+    chosen: list[str | None] = [None] * len(messages)
+    debug_logged_failure = False
+
+    for i, (msg, (point, _size, identifier)) in enumerate(zip(messages, metas)):
+        if identifier != _BUBBLE_IDENTIFIER or point is None:
+            continue
+        bx, by = point
+        search_left = bx - SENDER_MATCH_X_LEFT
+        search_right = bx + SENDER_MATCH_X_RIGHT
+        search_top = by - SENDER_MATCH_Y_ABOVE
+        search_bottom = by + SENDER_MATCH_Y_BELOW
+        target_y = by - SENDER_MATCH_TARGET_DY
+
+        best: tuple[OcrTextBlock, str] | None = None
+        best_cost: tuple[float, float] | None = None
+        for block, cleaned, _screen_bbox, (cx, cy) in candidates:
+            if not (
+                search_left <= cx <= search_right
+                and search_top <= cy <= search_bottom
+            ):
+                continue
+            cost = (abs(cy - target_y), abs(cx - bx))
+            if best_cost is None or cost < best_cost:
+                best_cost = cost
+                best = (block, cleaned)
+
+        if best is not None:
+            msg.sender_name = best[1]
+            chosen[i] = best[1]
+            matched_count += 1
+            if _verbose_debug():
+                logger.debug(
+                    "matched bubble at screen=(%.0f, %.0f) -> %r (cost=%s)",
+                    bx,
+                    by,
+                    best[1],
+                    best_cost,
+                )
+        else:
+            unmatched_count += 1
+            if _verbose_debug():
+                logger.debug(
+                    "no name match for bubble at screen=(%.0f, %.0f) "
+                    "search_rect_screen=(%.0f, %.0f, %.0f, %.0f)",
+                    bx,
+                    by,
+                    search_left,
+                    search_top,
+                    search_right,
+                    search_bottom,
+                )
+                if not debug_logged_failure and candidates:
+                    # For the first unmatched bubble, show the full per-
+                    # candidate geometry so the user can eyeball whether
+                    # the translation is correct.
+                    for block, cleaned, screen_bbox, (cx, cy) in candidates:
+                        inside = (
+                            search_left <= cx <= search_right
+                            and search_top <= cy <= search_bottom
+                        )
+                        logger.debug(
+                            "  matching bubble screen=(%.0f, %.0f), "
+                            "search rect screen=(%.0f, %.0f, %.0f, %.0f), "
+                            "block %r bbox_image_local=%s "
+                            "bbox_screen_translated=%s center_screen=(%.0f, %.0f), "
+                            "inside_rect=%s",
+                            bx,
+                            by,
+                            search_left,
+                            search_top,
+                            search_right,
+                            search_bottom,
+                            cleaned,
+                            block.bbox,
+                            screen_bbox,
+                            cx,
+                            cy,
+                            inside,
+                        )
+                    debug_logged_failure = True
+
+    logger.debug(
+        "name matching: matched=%d, unmatched=%d", matched_count, unmatched_count
+    )
+
+    return chosen
+
+
+def _save_debug_overlay(
+    window_bbox: tuple[int, int, int, int],
+    ocr_blocks: list[OcrTextBlock],
+    capture_offset: tuple[int, int],
+    scale: tuple[float, float],
+    messages: list[ChatMessage],
+    metas: list[_BubbleMeta],
+    chosen_names: list[str | None],
+    msg_list_bbox: tuple[float, float, float, float],
+    out_path: str = "/tmp/wechat_full.png",
+) -> None:
+    """Save the WeChat window screenshot annotated with:
+
+    - **Green** rectangle around the messages-list bbox (chrome-exclusion
+      boundary used by the matcher).
+    - **Blue** rectangles around every OCR text block's bbox.
+    - **Yellow** rectangles around each bubble's name-search region.
+    - **Red** text label at each bubble's left edge with the chosen name
+      (or ``?`` if no match).
+
+    Bubble and msg-list bboxes are in **screen points**; OCR block bboxes
+    are in **image-local pixels**. The captured image is at ``scale``x,
+    so we multiply point-space coords by ``scale`` before drawing on it.
+    """
+    try:
+        img = ImageGrab.grab(bbox=window_bbox)
+    except Exception as exc:  # pragma: no cover - debug-only path
+        logger.debug("DEBUG OVERLAY: window grab failed: %s", exc)
+        return
+
+    wl, wt = int(window_bbox[0]), int(window_bbox[1])
+    sx, sy = scale
+    draw = ImageDraw.Draw(img)
+
+    def _points_to_pixels(
+        left: float, top: float, right: float, bottom: float
+    ) -> tuple[int, int, int, int]:
+        return (
+            int((left - wl) * sx),
+            int((top - wt) * sy),
+            int((right - wl) * sx),
+            int((bottom - wt) * sy),
+        )
+
+    # Green: messages-list bbox (in screen points).
+    ml_l, ml_t, ml_r, ml_b = msg_list_bbox
+    draw.rectangle(
+        _points_to_pixels(ml_l, ml_t, ml_r, ml_b), outline=(0, 200, 0), width=2
+    )
+
+    # Blue: every OCR block (already in image-local pixels — draw directly).
+    for block in ocr_blocks:
+        draw.rectangle(block.bbox, outline=(0, 128, 255), width=1)
+
+    # Yellow search rects + red chosen-name labels for each bubble.
+    for i, (msg, (point, _size, identifier)) in enumerate(zip(messages, metas)):
+        if identifier != _BUBBLE_IDENTIFIER or point is None:
+            continue
+        bx, by = point
+        draw.rectangle(
+            _points_to_pixels(
+                bx - SENDER_MATCH_X_LEFT,
+                by - SENDER_MATCH_Y_ABOVE,
+                bx + SENDER_MATCH_X_RIGHT,
+                by + SENDER_MATCH_Y_BELOW,
+            ),
+            outline=(255, 200, 0),
+            width=1,
+        )
+        label = chosen_names[i] if chosen_names[i] else "?"
+        draw.text(
+            (int((bx - wl) * sx) + 4, int((by - wt) * sy) + 2),
+            str(label),
+            fill=(255, 0, 0),
+        )
+
+    try:
+        img.save(out_path, format="PNG")
+        logger.debug(
+            "DEBUG OVERLAY saved %s (window_bbox=%s, capture_offset=%s, "
+            "scale=%s, ocr_blocks=%d)",
+            out_path,
+            window_bbox,
+            capture_offset,
+            scale,
+            len(ocr_blocks),
+        )
+    except Exception as exc:  # pragma: no cover - debug-only path
+        logger.debug("DEBUG OVERLAY save failed: %s", exc)
+
+
+def _ocr_sender_names(
+    messages: list[ChatMessage],
+    metas: list[_BubbleMeta],
+    window_bbox: tuple[int, int, int, int] | None,
+    msg_list_bbox: tuple[float, float, float, float] | None,
+    *,
+    enabled: bool = True,
+    batch_label: str = "unspecified",
+) -> None:
+    """Populate ``sender_name`` on each chat-bubble message by:
+
+      1. Capturing the full WeChat window.
+      2. Running Vision OCR once on that capture.
+      3. Spatially matching each OCR block back to the bubble it labels.
+
+    When ``enabled`` is ``False``, this function is a no-op. We use that
+    for ``new_older`` batches revealed by scrolling — their sender names
+    are filled in by :func:`_inherit_sender_names` instead, since they
+    correspond to messages whose labels were rendered at a different
+    scroll position and therefore are no longer visible in the window we
+    would capture now.
+    """
+    bubble_count = sum(1 for (_p, _s, ident) in metas if ident == _BUBBLE_IDENTIFIER)
+    logger.debug(
+        "OCR batch enabled=%s, message_count=%d, bubble_count=%d, "
+        "scroll_batch=%s",
+        enabled,
+        len(messages),
+        bubble_count,
+        batch_label,
+    )
+    if not enabled:
+        return
+
+    if window_bbox is None or msg_list_bbox is None:
+        logger.warning(
+            "OCR batch skipped: missing window_bbox=%s or msg_list_bbox=%s",
+            window_bbox,
+            msg_list_bbox,
+        )
+        return
+
+    ocr_blocks, capture_offset, scale = _ocr_full_window(window_bbox)
+    chosen = _match_names_to_bubbles(
+        messages, metas, ocr_blocks, capture_offset, scale, msg_list_bbox
+    )
+    if _verbose_debug():
+        _save_debug_overlay(
+            window_bbox,
+            ocr_blocks,
+            capture_offset,
+            scale,
+            messages,
+            metas,
+            chosen,
+            msg_list_bbox,
+        )
+
+
+def _inherit_sender_names(
+    messages: list[ChatMessage],
+    metas: list[_BubbleMeta],
+) -> None:
+    """Fill ``sender_name`` for messages that lack one by inheriting from
+    nearby same-x-column bubbles.
+
+    Two passes:
+      1. **Forward**  — for each gap, look back at previous chat-bubble
+         messages in the same x-bucket. Covers the common case where WeChat
+         renders the sender name only above the head of a run of messages.
+      2. **Backward** — for any remaining gaps, look forward at later
+         chat-bubble messages in the same x-bucket. Best-effort attempt to
+         label older messages from earlier scroll iterations whose sender-
+         name strips were skipped at OCR time. May mislabel if a different
+         sender later occupies the same column; that risk is accepted.
+
+    Both passes use the :data:`SENDER_INHERIT_LOOKBACK` budget and stop
+    early at the first column change.
+    """
+    n = len(messages)
+
+    bubble_indices = [
+        i for i, (_p, _s, ident) in enumerate(metas) if ident == _BUBBLE_IDENTIFIER
+    ]
+    nulls_before = sum(1 for i in bubble_indices if messages[i].sender_name is None)
+
+    def _try_inherit(i: int, step: int) -> None:
+        msg = messages[i]
+        point, _size, identifier = metas[i]
+        if (
+            identifier != _BUBBLE_IDENTIFIER
+            or msg.sender_name is not None
+            or point is None
+        ):
+            return
+        x_bucket = round(point[0] / SENDER_X_BUCKET)
+        considered = 0
+        j = i + step
+        while 0 <= j < n:
+            other_point, _other_size, other_ident = metas[j]
+            if other_ident != _BUBBLE_IDENTIFIER:
+                j += step
+                continue
+            if other_point is None:
+                considered += 1
+                if considered >= SENDER_INHERIT_LOOKBACK:
+                    return
+                j += step
+                continue
+            other_bucket = round(other_point[0] / SENDER_X_BUCKET)
+            if other_bucket != x_bucket:
+                return
+            if messages[j].sender_name is not None:
+                msg.sender_name = messages[j].sender_name
+                return
+            considered += 1
+            if considered >= SENDER_INHERIT_LOOKBACK:
+                return
+            j += step
+
+    for i in range(n):
+        _try_inherit(i, -1)
+    for i in range(n - 1, -1, -1):
+        _try_inherit(i, +1)
+
+    nulls_after = sum(1 for i in bubble_indices if messages[i].sender_name is None)
+    logger.debug(
+        "inheritance pass complete, filled=%d of %d previously-null bubble messages "
+        "(remaining null=%d)",
+        nulls_before - nulls_after,
+        nulls_before,
+        nulls_after,
+    )
+
+
+def _log_geometry_diagnostics(ax_app: Any, msg_list: Any) -> None:
+    """One-shot diagnostic dump of the AX geometry around the messages list.
+
+    Logs the WeChat window's position/size, the messages list's
+    position/size, and the chain of intermediate parent elements with
+    their own positions/sizes, so we can reason about which coordinate
+    space WeChat is reporting bubble positions in.
+    """
+    def _pos(el: Any) -> tuple[float, float] | None:
+        return axvalue_to_point(ax_get(el, kAXPositionAttribute))
+
+    def _size(el: Any) -> tuple[float, float] | None:
+        return axvalue_to_size(ax_get(el, kAXSizeAttribute))
+
+    def _role(el: Any) -> str:
+        r = ax_get(el, kAXRoleAttribute)
+        return str(r) if isinstance(r, str) else "<no-role>"
+
+    def _ident(el: Any) -> str:
+        i = ax_get(el, kAXIdentifierAttribute)
+        return str(i) if isinstance(i, str) else ""
+
+    # Walk parents from msg_list up to the window (or until the chain
+    # terminates).
+    chain: list[str] = []
+    el = msg_list
+    window_pos: tuple[float, float] | None = None
+    window_size: tuple[float, float] | None = None
+    for _ in range(20):
+        chain.append(
+            f"{_role(el)}(id={_ident(el)!r}, pos={_pos(el)}, size={_size(el)})"
+        )
+        if _role(el) == kAXWindowRole:
+            window_pos = _pos(el)
+            window_size = _size(el)
+            break
+        parent = ax_get(el, kAXParentAttribute)
+        if parent is None:
+            break
+        el = parent
+
+    msg_list_pos = _pos(msg_list)
+    msg_list_size = _size(msg_list)
+    logger.debug(
+        "GEOMETRY: window_pos=%s, window_size=%s, msg_list_pos=%s, "
+        "msg_list_size=%s",
+        window_pos,
+        window_size,
+        msg_list_pos,
+        msg_list_size,
+    )
+
+    # Stash the window bbox so the one-shot debug image dump can capture
+    # an annotated screenshot of just the WeChat window.
+    global _LAST_WINDOW_BBOX
+    if window_pos is not None and window_size is not None:
+        _LAST_WINDOW_BBOX = (
+            int(window_pos[0]),
+            int(window_pos[1]),
+            int(window_pos[0] + window_size[0]),
+            int(window_pos[1] + window_size[1]),
+        )
+    else:
+        _LAST_WINDOW_BBOX = None
+    logger.debug("GEOMETRY parent_chain (msg_list -> window): %s", chain)
+
+    # Inspect the first chat-bubble child to compare its raw position with
+    # the messages list's reported bounds.
+    children = ax_get(msg_list, kAXChildrenAttribute) or []
+    for child in children:
+        if ax_get(child, kAXIdentifierAttribute) != _BUBBLE_IDENTIFIER:
+            continue
+        bubble_pos = _pos(child)
+        bubble_size = _size(child)
+        text = ax_get(child, kAXValueAttribute) or ax_get(child, kAXTitleAttribute)
+        delta: tuple[float, float] | None = None
+        if bubble_pos is not None and msg_list_pos is not None:
+            delta = (
+                bubble_pos[0] - msg_list_pos[0],
+                bubble_pos[1] - msg_list_pos[1],
+            )
+        logger.debug(
+            "GEOMETRY first_bubble: text=%r, raw_pos=%s, raw_size=%s, "
+            "(bubble_pos - msg_list_pos)=%s",
+            (str(text)[:40] + "...") if text and len(str(text)) > 40 else text,
+            bubble_pos,
+            bubble_size,
+            delta,
+        )
+        break
+    else:
+        logger.debug("GEOMETRY first_bubble: no chat_bubble_item_view found")
 
 
 def fetch_recent_messages(
@@ -215,20 +925,33 @@ def fetch_recent_messages(
     center = get_list_center(msg_list)
     scroll_to_bottom(msg_list, center)
 
+    _log_geometry_diagnostics(ax_app, msg_list)
+
     messages: list[ChatMessage] = []
+    metas: list[_BubbleMeta] = []
     scrolls = 0
     no_new_counter = 0
 
     while True:
-        image, list_origin, _ = capture_message_area(msg_list)
+        image, list_origin, list_size = capture_message_area(msg_list)
+        msg_list_bbox = (
+            list_origin[0],
+            list_origin[1],
+            list_origin[0] + list_size[0],
+            list_origin[1] + list_size[1],
+        )
 
         children = ax_get(msg_list, kAXChildrenAttribute) or []
         visible: list[ChatMessage] = []
+        visible_metas: list[_BubbleMeta] = []
 
         for child in children:
             text = ax_get(child, kAXValueAttribute) or ax_get(child, kAXTitleAttribute)
             if not text:
                 continue
+
+            identifier = ax_get(child, kAXIdentifierAttribute)
+            ident_str: str | None = identifier if isinstance(identifier, str) else None
 
             pos_ref = ax_get(child, kAXPositionAttribute)
             size_ref = ax_get(child, kAXSizeAttribute)
@@ -240,12 +963,24 @@ def fetch_recent_messages(
                 sender = classify_sender_for_message(image, list_origin, point, size)
 
             visible.append(ChatMessage(sender=sender, text=str(text)))
+            visible_metas.append((point, size, ident_str))
 
         if not visible:
             break
 
         if not messages:
+            # First batch (current screen, scrolled to bottom): capture the
+            # full window and spatially match OCR blocks to these bubbles.
+            _ocr_sender_names(
+                visible,
+                visible_metas,
+                _LAST_WINDOW_BBOX,
+                msg_list_bbox,
+                enabled=True,
+                batch_label="first",
+            )
             messages = visible
+            metas = visible_metas
         else:
             # Align on the oldest already-known message using its text as anchor.
             anchor_text = messages[0].text
@@ -257,11 +992,26 @@ def fetch_recent_messages(
 
             if idx is None:
                 new_older = visible
+                new_older_metas = visible_metas
             else:
                 new_older = visible[:idx]
+                new_older_metas = visible_metas[:idx]
 
             if new_older:
+                # Older messages revealed by scrolling up: their sender
+                # labels were rendered at a different scroll position and
+                # are no longer visible in the window we would capture now.
+                # Skip OCR; the backward inheritance pass fills them in.
+                _ocr_sender_names(
+                    new_older,
+                    new_older_metas,
+                    _LAST_WINDOW_BBOX,
+                    msg_list_bbox,
+                    enabled=False,
+                    batch_label="scroll_older",
+                )
                 messages = new_older + messages
+                metas = new_older_metas + metas
                 no_new_counter = 0
             else:
                 no_new_counter += 1
@@ -279,6 +1029,10 @@ def fetch_recent_messages(
 
     if len(messages) > last_n:
         messages = messages[-last_n:]
+        metas = metas[-last_n:]
+
+    # Inherit sender names across runs of consecutive same-sender bubbles.
+    _inherit_sender_names(messages, metas)
 
     logger.info(
         "Fetched %d messages from current chat (requested last_n=%d)",
