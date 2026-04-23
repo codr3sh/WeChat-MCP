@@ -22,6 +22,7 @@ from ApplicationServices import (
 from PIL import ImageDraw, ImageGrab
 
 from .file_analysis import FileAttachment, enrich_file_attachment
+from .image_analysis import ImageAttachment, enrich_image_attachment, is_image_message
 from .logging_config import logger
 from .mac_vision_ocr import OcrTextBlock, ocr_image_bytes
 from .wechat_accessibility import (
@@ -300,6 +301,7 @@ class ChatMessage:
     text: str
     sender_name: str | None = None
     file_info: FileAttachment | None = None
+    image_info: ImageAttachment | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -328,6 +330,12 @@ def _classify_message_text(text: str) -> str:
     """
     if len(text) > SENDER_NAME_MAX_LEN:
         return "length"
+    if text[0].isdigit():
+        # Real display names don't start with digits. Tracking numbers
+        # (34MP5136935), order IDs, SKUs, and barcodes all do — they
+        # drift into the sender-name search rect from adjacent bubble
+        # content or OCR-misaligned quoted-reply references.
+        return "leading_digit"
     if text[0].islower():
         # Real display names are Title Case (Latin-script) or non-cased
         # CJK glyphs; a leading lowercase letter signals message body.
@@ -1250,6 +1258,22 @@ def fetch_recent_messages(
     if file_detected:
         logger.debug(
             "Stage 3: processed %d file-attachment message(s)", file_detected
+        )
+
+    # Stage 4: detect image-placeholder messages ("Image") and, when
+    # WECHAT_MCP_IMAGE_ANALYSIS_ENABLED=1, screenshot the bubble rectangle
+    # and ask Claude Vision to describe it. Bbox is populated even when
+    # analysis is disabled so downstream consumers know which bubble an
+    # image occupies on screen.
+    image_detected = 0
+    for msg, (point, size, ident) in zip(messages, metas):
+        if ident != _BUBBLE_IDENTIFIER or not is_image_message(msg.text):
+            continue
+        msg.image_info = enrich_image_attachment(point, size)
+        image_detected += 1
+    if image_detected:
+        logger.debug(
+            "Stage 4: processed %d image message(s)", image_detected
         )
 
     logger.info(
