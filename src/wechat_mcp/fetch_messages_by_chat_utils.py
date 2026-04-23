@@ -21,6 +21,7 @@ from ApplicationServices import (
 )
 from PIL import ImageDraw, ImageGrab
 
+from .file_analysis import FileAttachment, enrich_file_attachment
 from .logging_config import logger
 from .mac_vision_ocr import OcrTextBlock, ocr_image_bytes
 from .wechat_accessibility import (
@@ -298,6 +299,7 @@ class ChatMessage:
     sender: SenderLabel
     text: str
     sender_name: str | None = None
+    file_info: FileAttachment | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1235,6 +1237,20 @@ def fetch_recent_messages(
 
     # Inherit sender names across runs of consecutive same-sender bubbles.
     _inherit_sender_names(messages, metas)
+
+    # Stage 3: detect file-attachment messages, resolve them to WeChat's
+    # on-disk copy, and (when WECHAT_MCP_FILE_ANALYSIS_ENABLED=1) fetch a
+    # content summary via Claude. Non-file messages are untouched.
+    file_detected = 0
+    for msg in messages:
+        attachment = enrich_file_attachment(msg.text)
+        if attachment is not None:
+            msg.file_info = attachment
+            file_detected += 1
+    if file_detected:
+        logger.debug(
+            "Stage 3: processed %d file-attachment message(s)", file_detected
+        )
 
     logger.info(
         "Fetched %d messages from current chat (requested last_n=%d)",
