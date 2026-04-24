@@ -107,6 +107,33 @@ _TIMESTAMP_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^(星期[一二三四五六日天]|周[一二三四五六日天])$"),
 )
 
+# Stage 7: broader pattern set for identifying full timestamp separator
+# *messages* in the AX message list (vs. _TIMESTAMP_PATTERNS, which is
+# narrowly tuned to reject single-line OCR fragments inside the sender-
+# name search rect). Includes compound forms WeChat uses for
+# longer-gap separators ("Yesterday 11:38", "2026-04-20 11:15") that
+# the narrower set deliberately omits.
+_SEPARATOR_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Time only — "11:15", "9:30", "3:45 PM"
+    re.compile(r"^\d{1,2}:\d{2}(\s?(AM|PM))?$", re.IGNORECASE),
+    # English day-relative + time — "Yesterday 11:38", "Today 09:44"
+    re.compile(
+        r"^(Yesterday|Today)\s+\d{1,2}:\d{2}(\s?(AM|PM))?$", re.IGNORECASE
+    ),
+    # English day-relative alone — "Yesterday", "Today"
+    re.compile(r"^(Yesterday|Today)$", re.IGNORECASE),
+    # Chinese day-relative + optional time — "昨天 11:38", "今天", "前天 09:44"
+    re.compile(r"^(昨天|今天|前天)(\s*\d{1,2}:\d{2})?$"),
+    # Chinese weekday + optional time — "星期一", "周二 11:15"
+    re.compile(
+        r"^(星期[一二三四五六日天]|周[一二三四五六日天])(\s*\d{1,2}:\d{2})?$"
+    ),
+    # ISO-like date + optional time — "2026-04-20", "2026-04-20 11:15"
+    re.compile(r"^\d{4}-\d{1,2}-\d{1,2}(\s+\d{1,2}:\d{2})?$"),
+    # Slash date + optional time — "4/20", "12/31/2026 11:15"
+    re.compile(r"^\d{1,2}/\d{1,2}(/\d{2,4})?(\s+\d{1,2}:\d{2})?$"),
+)
+
 # Common English function words. If any appear as a whole word in an OCR
 # result the result is rejected — real display names are proper nouns and
 # do not contain conjunctions / prepositions / auxiliaries.
@@ -306,6 +333,19 @@ class ChatMessage:
     mentions: list[str] = field(default_factory=list)
     reply_to: ReplyContext | None = None
     is_self_mention: bool = False
+    # Stage 7: WeChat-display-format timestamp (e.g. "11:15", "Yesterday
+    # 11:38", "2026-04-20"), populated by walking WeChat's between-group
+    # timestamp separators forward through subsequent messages. Stays
+    # ``None`` when the fetch contains no separators at all (no anchor
+    # to propagate from).
+    #
+    # **Approximation caveat:** for messages preceding the first visible
+    # separator in a fetch, this is back-filled with the first separator
+    # value as an UPPER BOUND — the actual send time was at-or-before
+    # that timestamp. The list-position ordering still reflects arrival
+    # order, so callers can reason about relative sequence even when the
+    # absolute time is bounded rather than exact.
+    timestamp_approximate: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1025,6 +1065,88 @@ def _inherit_sender_names(
     )
 
 
+def _is_timestamp_separator(text: str) -> bool:
+    """True iff ``text`` looks like one of WeChat's between-group
+    timestamp separators (broader than :func:`_looks_like_timestamp`,
+    which is intentionally narrower for OCR filtering — see comments
+    on :data:`_SEPARATOR_PATTERNS`).
+    """
+    if not text:
+        return False
+    return any(p.match(text) for p in _SEPARATOR_PATTERNS)
+
+
+def _is_separator_message(msg: ChatMessage) -> bool:
+    """True iff this :class:`ChatMessage` is a WeChat timestamp separator
+    rather than a real chat bubble.
+
+    Triple-conjunction safety net so that a real message whose body
+    text happens to be a timestamp string ("11:15", say) doesn't get
+    misclassified as a separator: a real bubble would have its
+    ``sender`` set to ME/OTHER and ``sender_name`` populated by Stage 1
+    OCR, both of which a true separator lacks.
+    """
+    return (
+        msg.sender == "UNKNOWN"
+        and msg.sender_name is None
+        and _is_timestamp_separator(msg.text.strip())
+    )
+
+
+def _attach_message_timestamps(messages: list[ChatMessage]) -> None:
+    """Populate ``timestamp_approximate`` on every message via two passes
+    over ``messages`` (in arrival order).
+
+    1. **Forward fill**: walk in order; whenever we hit a separator,
+       remember its text; assign it to every subsequent non-separator
+       message until the next separator appears. Separator messages
+       receive their own text.
+    2. **Backward fill**: any messages still ``None`` after the forward
+       pass (i.e. the head of the list before the first separator)
+       inherit the *first* separator's text. This is an upper-bound
+       approximation — those messages were sent at-or-before that
+       time. List position still preserves arrival order.
+
+    No-separator fetches leave every message with ``timestamp_approximate
+    = None`` (no anchor to propagate from).
+    """
+    # Pass 1: forward fill. Track the most recent separator's text.
+    current_ts: str | None = None
+    forward_fills = 0
+    separators_seen = 0
+    for msg in messages:
+        if _is_separator_message(msg):
+            current_ts = msg.text.strip()
+            msg.timestamp_approximate = current_ts
+            separators_seen += 1
+            continue
+        if current_ts is not None:
+            msg.timestamp_approximate = current_ts
+            forward_fills += 1
+
+    # Pass 2: backward fill from the first separator we observed.
+    first_separator_ts: str | None = None
+    for msg in messages:
+        if _is_separator_message(msg):
+            first_separator_ts = msg.text.strip()
+            break
+
+    backward_fills = 0
+    if first_separator_ts is not None:
+        for msg in messages:
+            if msg.timestamp_approximate is None:
+                msg.timestamp_approximate = first_separator_ts
+                backward_fills += 1
+
+    logger.debug(
+        "timestamps: %d separator(s) seen, %d forward-fill(s), "
+        "%d backward-fill(s)",
+        separators_seen,
+        forward_fills,
+        backward_fills,
+    )
+
+
 def _log_geometry_diagnostics(ax_app: Any, msg_list: Any) -> None:
     """One-shot diagnostic dump of the AX geometry around the messages list.
 
@@ -1306,6 +1428,14 @@ def fetch_recent_messages(
         reply_count,
         self_mention_count,
     )
+
+    # Stage 7: attach approximate timestamps via WeChat's between-group
+    # timestamp separators. Runs LAST in the enrichment chain because the
+    # separator-detection predicate depends on Stage 1's sender_name and
+    # Stage 2's sender field — running earlier would misclassify some
+    # bubbles as separators (or vice-versa) before classification was
+    # complete.
+    _attach_message_timestamps(messages)
 
     logger.info(
         "Fetched %d messages from current chat (requested last_n=%d)",
